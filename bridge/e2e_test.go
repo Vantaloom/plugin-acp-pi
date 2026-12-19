@@ -239,6 +239,9 @@ func TestE2ECompaction(t *testing.T) {
 	if !strings.Contains(requestText(done), "SUMMARY-OF-EVERYTHING") {
 		t.Fatalf("summary missing: %v", done)
 	}
+	if !strings.Contains(res.SummaryMessage, "SUMMARY-OF-EVERYTHING") {
+		t.Fatalf("summary missing from session/compact result: %+v", res)
+	}
 	if !strings.Contains(requestText(e.llm.request(2)), "keep names") {
 		t.Fatal("compaction instructions not passed")
 	}

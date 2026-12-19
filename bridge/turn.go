@@ -267,5 +267,5 @@ func (s *session) compact(ctx context.Context, instructions string) (any, error)
 	_ = json.Unmarshal(raw, &res)
 	// pi's tokensBefore is its measured context; what follows the compaction is only an estimate until the next
 	// model response, so no post count is reported.
-	return acp.SessionCompactResult{Compacted: true, PreTokens: res.TokensBefore, ContextWindowTokens: window}, nil
+	return acp.SessionCompactResult{Compacted: true, PreTokens: res.TokensBefore, ContextWindowTokens: window, SummaryMessage: res.Summary}, nil
 }
