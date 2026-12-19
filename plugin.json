@@ -1,0 +1,26 @@
+{
+  "id": "official.acp-pi",
+  "name": "ACP 适配器 · pi",
+  "version": "1.0.0",
+  "publisher": "Vantaloom",
+  "official": true,
+  "defaultEnabled": true,
+  "category": "expert",
+  "summary": "pi 智能体独立 ACP 适配器（全模型池支持与 Vantaloom 原生子代理编排）",
+  "description": "pi 智能体独立 ACP 适配器（全模型池支持与 Vantaloom 原生子代理编排）",
+  "hue": 142,
+  "hasSettings": true,
+  "routes": [],
+  "provides": [
+    "acp.adapter.pi"
+  ],
+  "optionalInject": [],
+  "permissions": [
+    "process",
+    "filesystem",
+    "network"
+  ],
+  "frontend": {
+    "entry": "web/index.mjs"
+  }
+}
