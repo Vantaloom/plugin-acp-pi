@@ -140,12 +140,20 @@ func (s *session) prompt(ctx context.Context, p acp.SessionPromptParams) (any, e
 			return acp.SessionPromptResult{StopReason: "cancelled"}, nil
 		}
 	}
+	roundID := ""
+	if p.Meta != nil {
+		if rid, ok := p.Meta["roundId"].(string); ok {
+			roundID = strings.TrimSpace(rid)
+		}
+	}
+
 	switch {
 	case out.err != nil:
 		return nil, internalError(out.err.Error())
 	case out.aborted:
 		return acp.SessionPromptResult{StopReason: "cancelled"}, nil
 	default:
+		s.recordCompletedRound(ctx, roundID)
 		return acp.SessionPromptResult{StopReason: "end_turn"}, nil
 	}
 }

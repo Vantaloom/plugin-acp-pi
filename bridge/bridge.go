@@ -107,7 +107,10 @@ func (b *Bridge) registerHandlers() {
 			PromptCapabilities: &acp.PromptCapabilities{Image: true, EmbeddedContext: true},
 			// pi connects the host's MCP itself, over streamable HTTP.
 			McpCapabilities:     &acp.McpCapabilities{HTTP: true},
-			SessionCapabilities: map[string]any{"close": map[string]any{}},
+			SessionCapabilities: map[string]any{
+				"close":    map[string]any{},
+				"rollback": map[string]any{},
+			},
 			// A rejected permission's reason becomes the blocked call's result (channel.go askPermission); danger
 			// reflection is native (reflection.go): the legacy tag question, no 「裁决」 tool needed.
 			Meta: acp.WithEffortCapabilities(
@@ -217,6 +220,8 @@ func (b *Bridge) registerHandlers() {
 		s.cancel()
 		return map[string]any{}, nil
 	})
+
+	b.peer.Handle(methodSessionRollback, b.handleSessionRollback)
 
 	b.peer.Handle(acp.MethodSessionClose, func(_ context.Context, raw json.RawMessage) (any, error) {
 		var p acp.SessionCloseParams

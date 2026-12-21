@@ -105,7 +105,11 @@ func customizePiLaunch(ctx context.Context, req *acphostv1.PrepareLaunchRequest,
 	}
 	draft.Env = append(draft.Env, models.env...)
 
-	if len(req.GetPriorRounds()) > 0 {
+	draft.SessionNewMeta["runtimeDataDir"] = rtDir
+	if resumeFile, nativeReady := bridge.PrepareNativeResume(rtDir); nativeReady {
+		draft.SessionNewMeta["resumePiSessionFile"] = resumeFile
+		draft.SessionNewMeta["nativeSnapshotRestored"] = true
+	} else if len(req.GetPriorRounds()) > 0 {
 		raw, err := bridge.EncodeRounds(req.GetPriorRounds())
 		if err != nil {
 			return err
