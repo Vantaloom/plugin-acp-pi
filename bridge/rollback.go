@@ -94,6 +94,7 @@ func (b *Bridge) handleSessionRollback(ctx context.Context, raw json.RawMessage)
 	}
 	targetEntryID := ""
 	newLen := -1
+	noop := false
 	rid := strings.TrimSpace(p.RoundID)
 	if rid != "" {
 		for i := len(s.roundEntries) - 1; i >= 0; i-- {
@@ -106,6 +107,9 @@ func (b *Bridge) handleSessionRollback(ctx context.Context, raw json.RawMessage)
 				} else if i+1 < len(s.roundEntries) {
 					targetEntryID = s.roundEntries[i+1].EntryID
 					newLen = i + 1
+				} else {
+					// Exclusive rollback to the latest completed round drops 0 turns — already at exact state.
+					noop = true
 				}
 				break
 			}
@@ -113,6 +117,9 @@ func (b *Bridge) handleSessionRollback(ctx context.Context, raw json.RawMessage)
 	}
 	s.mu.Unlock()
 
+	if noop {
+		return sessionRollbackResult{Handled: true}, nil
+	}
 	if targetEntryID == "" || newLen < 0 {
 		return sessionRollbackResult{Handled: false}, nil
 	}
