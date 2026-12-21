@@ -51,8 +51,6 @@ type session struct {
 	completedTurns    uint64
 	reflection        *pendingReflection
 	reflectionSeq     uint64
-	runtimeDataDir    string
-	sessionFile       string
 	roundEntries      []piRoundEntry
 }
 
@@ -130,27 +128,7 @@ func (b *Bridge) newSession(ctx context.Context, p acp.SessionNewParams) (*sessi
 		return nil, err
 	}
 
-	runtimeDataDir := ""
-	resumeSessionFile := ""
-	if p.Meta != nil {
-		if v, ok := p.Meta["runtimeDataDir"].(string); ok {
-			runtimeDataDir = strings.TrimSpace(v)
-		}
-		if v, ok := p.Meta["resumePiSessionFile"].(string); ok {
-			resumeSessionFile = strings.TrimSpace(v)
-		}
-	}
-	s.runtimeDataDir = runtimeDataDir
-
-	sessionDirPath := filepath.Join(opts.AgentDir, sessionsDir)
-	if runtimeDataDir != "" {
-		persistDir := filepath.Join(runtimeDataDir, "pi-sessions")
-		if mkErr := os.MkdirAll(persistDir, 0o700); mkErr == nil {
-			sessionDirPath = persistDir
-		}
-	}
-
-	args := []string{"--mode", "rpc", "--offline", "--session-dir", sessionDirPath, "-e", extPath}
+	args := []string{"--mode", "rpc", "--offline", "--session-dir", filepath.Join(opts.AgentDir, sessionsDir), "-e", extPath}
 	if p.SystemPrompt != nil && strings.TrimSpace(p.SystemPrompt.Content) != "" {
 		s.appendPrompt = p.SystemPrompt.Content
 		path := filepath.Join(opts.AgentDir, appendFile)
@@ -166,12 +144,7 @@ func (b *Bridge) newSession(ctx context.Context, p acp.SessionNewParams) (*sessi
 		args = append(args, "--tools", "+grep,+find,+ls")
 		s.nativeTools = []string{"read", "bash", "edit", "write", "grep", "find", "ls"}
 	}
-	if resumeSessionFile != "" {
-		args = append(args, "--session", resumeSessionFile)
-		if st, err := loadPiNativeState(runtimeDataDir); err == nil && st != nil {
-			s.roundEntries = append([]piRoundEntry(nil), st.Rounds...)
-		}
-	} else if opts.RelayRounds != "" {
+	if opts.RelayRounds != "" {
 		path, err := relaySession(opts.AgentDir, opts.RelayRounds, cwd, opts.Provider)
 		if err != nil {
 			return nil, err
@@ -199,7 +172,6 @@ func (b *Bridge) newSession(ctx context.Context, p acp.SessionNewParams) (*sessi
 	}
 	var state struct {
 		SessionID     string `json:"sessionId"`
-		SessionFile   string `json:"sessionFile"`
 		ThinkingLevel string `json:"thinkingLevel"`
 		Model         *struct {
 			ID            string `json:"id"`
@@ -211,7 +183,6 @@ func (b *Bridge) newSession(ctx context.Context, p acp.SessionNewParams) (*sessi
 		return nil, fmt.Errorf("pi get_state gave no session id: %s", shortText(string(stateRaw), 300))
 	}
 	s.id = state.SessionID
-	s.sessionFile = strings.TrimSpace(state.SessionFile)
 	s.defaultEffort = strings.ToLower(strings.TrimSpace(state.ThinkingLevel))
 	if state.Model != nil {
 		s.modelID, s.contextWindow = state.Model.ID, state.Model.ContextWindow

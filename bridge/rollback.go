@@ -3,19 +3,18 @@ package bridge
 import (
 	"context"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"vantaloom.dev/sdk/go/acp"
 )
 
-const (
-	methodSessionRollback  = "session/rollback"
-	piNativeStateFileName  = "pi-native-state.json"
-	rollbackCutoffFileName = "rollback-cutoff.json"
-)
+const methodSessionRollback = "session/rollback"
+
+type piRoundEntry struct {
+	RoundID string
+	EntryID string
+}
 
 type sessionRollbackParams struct {
 	SessionID       string   `json:"sessionId"`
@@ -30,151 +29,60 @@ type sessionRollbackResult struct {
 	Handled bool `json:"handled"`
 }
 
-type piRoundEntry struct {
-	RoundID string `json:"roundId"`
-	EntryID string `json:"entryId"`
-}
-
-type piNativeState struct {
-	SessionFile string         `json:"sessionFile,omitempty"`
-	Rounds      []piRoundEntry `json:"rounds,omitempty"`
-	UpdatedAtMs int64          `json:"updatedAtMs"`
-}
-
-func loadPiNativeState(rtDir string) (*piNativeState, error) {
-	if strings.TrimSpace(rtDir) == "" {
-		return nil, nil
-	}
-	raw, err := os.ReadFile(filepath.Join(rtDir, piNativeStateFileName))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var st piNativeState
-	if err := json.Unmarshal(raw, &st); err != nil {
-		return nil, err
-	}
-	return &st, nil
-}
-
-func savePiNativeState(rtDir string, st *piNativeState) error {
-	if strings.TrimSpace(rtDir) == "" || st == nil {
-		return nil
-	}
-	if err := os.MkdirAll(rtDir, 0o700); err != nil {
-		return err
-	}
-	st.UpdatedAtMs = time.Now().UnixMilli()
-	raw, err := json.Marshal(st)
-	if err != nil {
-		return err
-	}
-	path := filepath.Join(rtDir, piNativeStateFileName)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-// PrepareNativeResume checks whether a live Pi native `.jsonl` session file can be resumed directly on cold start
-// (preserving native thinking blocks, signatures, and images). If a cold rollback cutoff is pending, it clears the
-// stale native pointer so the host's truncated history rebuilds cleanly.
-func PrepareNativeResume(rtDir string) (sessionFile string, nativeReady bool) {
-	rtDir = strings.TrimSpace(rtDir)
-	if rtDir == "" {
-		return "", false
-	}
-	cutoffPath := filepath.Join(rtDir, rollbackCutoffFileName)
-	if _, err := os.Stat(cutoffPath); err == nil {
-		_ = os.Remove(cutoffPath)
-		_ = os.Remove(filepath.Join(rtDir, piNativeStateFileName))
-		return "", false
-	}
-	st, err := loadPiNativeState(rtDir)
-	if err != nil || st == nil || strings.TrimSpace(st.SessionFile) == "" {
-		return "", false
-	}
-	if info, err := os.Stat(st.SessionFile); err == nil && !info.IsDir() && info.Size() > 0 {
-		return st.SessionFile, true
-	}
-	return "", false
-}
-
-type piForkMessage struct {
-	EntryID string `json:"entryId"`
-	Text    string `json:"text"`
-}
-
-func (s *session) fetchForkMessages(ctx context.Context) ([]piForkMessage, error) {
-	if s.pi == nil {
-		return nil, nil
-	}
-	fCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	raw, err := s.pi.call(fCtx, map[string]any{"type": "get_fork_messages"})
-	if err != nil {
-		return nil, err
-	}
-	var res struct {
-		Messages []piForkMessage `json:"messages"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return nil, err
-	}
-	return res.Messages, nil
-}
-
+// recordCompletedRound queries Pi's official `get_fork_messages` RPC after a clean turn and records the
+// latest user message's native `entryId` in memory for exact `session/rollback` targeting.
+// Zero sidecar files are written to disk; cold restarts rebuild from `plugins/conversations`.
 func (s *session) recordCompletedRound(ctx context.Context, roundID string) {
 	roundID = strings.TrimSpace(roundID)
-	msgs, err := s.fetchForkMessages(ctx)
-	if err != nil || len(msgs) == 0 {
+	if roundID == "" || s.pi == nil {
 		return
 	}
-	lastEntryID := strings.TrimSpace(msgs[len(msgs)-1].EntryID)
-	if lastEntryID == "" {
+	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	data, err := s.pi.call(qCtx, map[string]any{"type": "get_fork_messages"})
+	if err != nil {
+		return
+	}
+	var payload struct {
+		Messages []struct {
+			EntryID string `json:"entryId"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal(data, &payload) != nil || len(payload.Messages) == 0 {
+		return
+	}
+	latestEntryID := strings.TrimSpace(payload.Messages[len(payload.Messages)-1].EntryID)
+	if latestEntryID == "" {
 		return
 	}
 
 	s.mu.Lock()
-	if roundID != "" {
-		replaced := false
-		for i := len(s.roundEntries) - 1; i >= 0; i-- {
-			if s.roundEntries[i].RoundID == roundID {
-				s.roundEntries[i].EntryID = lastEntryID
-				s.roundEntries = s.roundEntries[:i+1]
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			s.roundEntries = append(s.roundEntries, piRoundEntry{
-				RoundID: roundID,
-				EntryID: lastEntryID,
-			})
+	defer s.mu.Unlock()
+	for i := len(s.roundEntries) - 1; i >= 0; i-- {
+		if s.roundEntries[i].RoundID == roundID {
+			s.roundEntries[i].EntryID = latestEntryID
+			s.roundEntries = s.roundEntries[:i+1]
+			return
 		}
 	}
-	rtDir := s.runtimeDataDir
-	sessFile := s.sessionFile
-	roundsCopy := append([]piRoundEntry(nil), s.roundEntries...)
-	s.mu.Unlock()
-
-	if rtDir != "" && sessFile != "" {
-		_ = savePiNativeState(rtDir, &piNativeState{
-			SessionFile: sessFile,
-			Rounds:      roundsCopy,
-		})
-	}
+	s.roundEntries = append(s.roundEntries, piRoundEntry{
+		RoundID: roundID,
+		EntryID: latestEntryID,
+	})
 }
 
 func (b *Bridge) handleSessionRollback(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p sessionRollbackParams
 	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, invalidParams(err)
+		return nil, &acp.RPCError{Code: acp.CodeInvalidParams, Message: err.Error()}
 	}
-	s := b.lookup(p.SessionID)
+	sid := strings.TrimSpace(p.SessionID)
+	if sid == "" {
+		return nil, &acp.RPCError{Code: acp.CodeInvalidParams, Message: "sessionId is required"}
+	}
+	b.mu.Lock()
+	s := b.sessions[sid]
+	b.mu.Unlock()
 	if s == nil || s.pi == nil {
 		return sessionRollbackResult{Handled: false}, nil
 	}
@@ -184,76 +92,48 @@ func (b *Bridge) handleSessionRollback(ctx context.Context, raw json.RawMessage)
 		s.mu.Unlock()
 		return nil, &acp.RPCError{Code: acp.CodeInvalidParams, Message: "cannot rollback while turn is active"}
 	}
-	entries := append([]piRoundEntry(nil), s.roundEntries...)
-	rtDir := s.runtimeDataDir
-	s.mu.Unlock()
-
 	targetEntryID := ""
 	newLen := -1
 	rid := strings.TrimSpace(p.RoundID)
 	if rid != "" {
-		for i := len(entries) - 1; i >= 0; i-- {
-			if entries[i].RoundID == rid {
+		for i := len(s.roundEntries) - 1; i >= 0; i-- {
+			if s.roundEntries[i].RoundID == rid {
 				if p.Inclusive {
-					targetEntryID = entries[i].EntryID
+					// Pi's official `fork(entryId)` creates a new branch pointing to the parent of `entryId`
+					// (dropping `entryId` and all subsequent turns while preserving exact prior entries & thinking).
+					targetEntryID = s.roundEntries[i].EntryID
 					newLen = i
-				} else if i+1 < len(entries) {
-					targetEntryID = entries[i+1].EntryID
+				} else if i+1 < len(s.roundEntries) {
+					targetEntryID = s.roundEntries[i+1].EntryID
 					newLen = i + 1
 				}
 				break
 			}
 		}
 	}
+	s.mu.Unlock()
 
-	// Fallback: query Pi's live `get_fork_messages` and select by `remainingRounds` index.
-	if targetEntryID == "" {
-		if msgs, err := s.fetchForkMessages(ctx); err == nil && p.RemainingRounds >= 0 && p.RemainingRounds < len(msgs) {
-			targetEntryID = strings.TrimSpace(msgs[p.RemainingRounds].EntryID)
-			if p.RemainingRounds <= len(entries) {
-				newLen = p.RemainingRounds
-			}
-		}
-	}
-	if targetEntryID == "" {
+	if targetEntryID == "" || newLen < 0 {
 		return sessionRollbackResult{Handled: false}, nil
 	}
 
-	// Official Pi RPC command: `fork` rewinds the live session cleanly to the exact state before `entryId`,
-	// preserving every prior message, thinking block, signature, image, and tool call without killing Pi.
-	if _, err := s.pi.call(ctx, map[string]any{
-		"type":    "fork",
-		"entryId": targetEntryID,
-	}); err != nil {
+	fCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	data, err := s.pi.call(fCtx, map[string]any{"type": "fork", "entryId": targetEntryID})
+	if err != nil {
 		return sessionRollbackResult{Handled: false}, nil
 	}
-
-	newSessionFile := ""
-	if stRaw, err := s.pi.call(ctx, map[string]any{"type": "get_state"}); err == nil {
-		var st struct {
-			SessionFile string `json:"sessionFile"`
-		}
-		if json.Unmarshal(stRaw, &st) == nil {
-			newSessionFile = strings.TrimSpace(st.SessionFile)
-		}
+	var res struct {
+		Cancelled bool `json:"cancelled"`
+	}
+	if len(data) > 0 && json.Unmarshal(data, &res) == nil && res.Cancelled {
+		return sessionRollbackResult{Handled: false}, nil
 	}
 
 	s.mu.Lock()
 	if newLen >= 0 && newLen <= len(s.roundEntries) {
 		s.roundEntries = s.roundEntries[:newLen]
 	}
-	if newSessionFile != "" {
-		s.sessionFile = newSessionFile
-	}
-	sessFile := s.sessionFile
-	roundsCopy := append([]piRoundEntry(nil), s.roundEntries...)
 	s.mu.Unlock()
-
-	if rtDir != "" && sessFile != "" {
-		_ = savePiNativeState(rtDir, &piNativeState{
-			SessionFile: sessFile,
-			Rounds:      roundsCopy,
-		})
-	}
 	return sessionRollbackResult{Handled: true}, nil
 }

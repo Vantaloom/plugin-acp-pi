@@ -1,100 +1,123 @@
 package bridge
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"io"
-	"os"
-	"path/filepath"
 	"testing"
+	"time"
 )
 
-func TestPiNativeForkRollbackAndPersistence(t *testing.T) {
-	rtDir := t.TempDir()
-	origFile := filepath.Join(rtDir, "pi-sessions", "orig.jsonl")
-	forkFile := filepath.Join(rtDir, "pi-sessions", "forked.jsonl")
-	if err := os.MkdirAll(filepath.Dir(origFile), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(origFile, []byte("{\"type\":\"session\"}\n"), 0o600)
-	_ = os.WriteFile(forkFile, []byte("{\"type\":\"session\"}\n{\"type\":\"message\"}\n"), 0o600)
+func TestPiNativeRPCForkRollbackInMemoryOnly(t *testing.T) {
+	t.Parallel()
 
-	// Fake piProc over in-memory pipes responding to `fork` and `get_state`.
-	inR, inW := io.Pipe()
-	outR, outW := io.Pipe()
-	defer inR.Close()
-	defer inW.Close()
-	defer outR.Close()
-	defer outW.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
-	pp := &piProc{
-		stdin:   inW,
-		stderr:  newTailBuffer(4096),
-		pending: map[string]chan piResponse{},
-		done:    make(chan struct{}),
-	}
-	go pp.readLoop(outR)
+	piInR, piInW := io.Pipe()
+	piOutR, piOutW := io.Pipe()
+	defer piInW.Close()
+	defer piOutW.Close()
 
-	var gotForkEntryID string
+	var forkedEntryID string
+	var cancelNextFork bool
+
 	go func() {
-		sc := bufio.NewScanner(inR)
-		enc := json.NewEncoder(outW)
-		for sc.Scan() {
-			var cmd map[string]any
-			if json.Unmarshal(sc.Bytes(), &cmd) != nil {
-				continue
+		dec := json.NewDecoder(piInR)
+		enc := json.NewEncoder(piOutW)
+		for {
+			var req map[string]any
+			if err := dec.Decode(&req); err != nil {
+				return
 			}
-			id, _ := cmd["id"].(string)
-			typ, _ := cmd["type"].(string)
+			id, _ := req["id"].(string)
+			typ, _ := req["type"].(string)
 			switch typ {
 			case "fork":
-				gotForkEntryID, _ = cmd["entryId"].(string)
-				_ = enc.Encode(map[string]any{"type": "response", "id": id, "success": true, "data": map[string]any{"text": "msg2", "cancelled": false}})
-			case "get_state":
-				_ = enc.Encode(map[string]any{"type": "response", "id": id, "success": true, "data": map[string]any{"sessionId": "pi-s1", "sessionFile": forkFile}})
+				forkedEntryID, _ = req["entryId"].(string)
+				_ = enc.Encode(map[string]any{
+					"type":    "response",
+					"id":      id,
+					"command": "fork",
+					"success": true,
+					"data":    map[string]any{"cancelled": cancelNextFork},
+				})
+			default:
+				_ = enc.Encode(map[string]any{
+					"type":    "response",
+					"id":      id,
+					"command": typ,
+					"success": true,
+					"data":    map[string]any{},
+				})
 			}
 		}
 	}()
 
+	proc := &piProc{
+		stdin:   piInW,
+		pending: make(map[string]chan piResponse),
+	}
+	go proc.readLoop(piOutR)
+
 	s := &session{
-		id:             "pi-s1",
-		pi:             pp,
-		runtimeDataDir: rtDir,
-		sessionFile:    origFile,
+		id: "pi-sess-1",
+		pi: proc,
 		roundEntries: []piRoundEntry{
-			{RoundID: "r1", EntryID: "entry-u1"},
-			{RoundID: "r2", EntryID: "entry-u2"},
-			{RoundID: "r3", EntryID: "entry-u3"},
+			{RoundID: "r1", EntryID: "entry-1"},
+			{RoundID: "r2", EntryID: "entry-2"},
+			{RoundID: "r3", EntryID: "entry-3"},
 		},
 	}
-	b := &Bridge{sessions: map[string]*session{"pi-s1": s}}
+	b := &Bridge{sessions: map[string]*session{"pi-sess-1": s}}
 
+	// Inclusive rollback to r2 calls official pi RPC `fork(entryId: "entry-2")` and keeps only r1.
 	raw, _ := json.Marshal(sessionRollbackParams{
-		SessionID:       "pi-s1",
-		RoundID:         "r2",
-		Inclusive:       true,
-		RemainingRounds: 1,
-		DroppedTurns:    2,
+		SessionID: "pi-sess-1",
+		RoundID:   "r2",
+		Inclusive: true,
 	})
-	out, err := b.handleSessionRollback(context.Background(), raw)
+	out, err := b.handleSessionRollback(ctx, raw)
 	if err != nil {
-		t.Fatalf("handleSessionRollback failed: %v", err)
+		t.Fatalf("handleSessionRollback: %v", err)
 	}
-	res, ok := out.(sessionRollbackResult)
-	if !ok || !res.Handled {
-		t.Fatalf("expected Handled=true, got %+v", out)
+	if res, _ := out.(sessionRollbackResult); !res.Handled {
+		t.Fatalf("expected Handled=true, got %+v", res)
 	}
-	if gotForkEntryID != "entry-u2" {
-		t.Fatalf("pi fork entryId = %q, want entry-u2", gotForkEntryID)
+	if forkedEntryID != "entry-2" {
+		t.Fatalf("forkedEntryID = %q, want entry-2", forkedEntryID)
 	}
 	if len(s.roundEntries) != 1 || s.roundEntries[0].RoundID != "r1" {
-		t.Fatalf("remaining roundEntries = %+v, want [r1]", s.roundEntries)
+		t.Fatalf("roundEntries = %+v, want [r1]", s.roundEntries)
 	}
 
-	// Cold restart after native rollback should resume the forked native `.jsonl` directly.
-	resumePath, ready := PrepareNativeResume(rtDir)
-	if !ready || resumePath != forkFile {
-		t.Fatalf("PrepareNativeResume = (%q, %v), want (%q, true)", resumePath, ready, forkFile)
+	// Unknown roundId fails closed (Handled=false) without calling fork.
+	forkedEntryID = ""
+	rawMiss, _ := json.Marshal(sessionRollbackParams{
+		SessionID: "pi-sess-1",
+		RoundID:   "r_unknown",
+		Inclusive: true,
+	})
+	outMiss, err := b.handleSessionRollback(ctx, rawMiss)
+	if err != nil {
+		t.Fatalf("unexpected error on unknown roundId: %v", err)
+	}
+	if res, _ := outMiss.(sessionRollbackResult); res.Handled || forkedEntryID != "" {
+		t.Fatalf("expected Handled=false for unknown roundId, got res=%+v fork=%q", res, forkedEntryID)
+	}
+
+	// Cancelled fork response fails closed (Handled=false).
+	cancelNextFork = true
+	rawCancel, _ := json.Marshal(sessionRollbackParams{
+		SessionID: "pi-sess-1",
+		RoundID:   "r1",
+		Inclusive: true,
+	})
+	outCancel, err := b.handleSessionRollback(ctx, rawCancel)
+	if err != nil {
+		t.Fatalf("unexpected error on cancelled fork: %v", err)
+	}
+	if res, _ := outCancel.(sessionRollbackResult); res.Handled {
+		t.Fatalf("expected Handled=false when pi fork cancelled, got %+v", res)
 	}
 }
