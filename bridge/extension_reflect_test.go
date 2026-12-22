@@ -188,9 +188,9 @@ console.log(JSON.stringify({ planActive, restoredActive, blockedRead, blockedWri
 		t.Fatalf("node: %v\n%s", err, errOut.String())
 	}
 	var got struct {
-		PlanActive       []string `json:"planActive"`
-		RestoredActive   []string `json:"restoredActive"`
-		BlockedRead      struct {
+		PlanActive     []string `json:"planActive"`
+		RestoredActive []string `json:"restoredActive"`
+		BlockedRead    struct {
 			Block  bool   `json:"block"`
 			Reason string `json:"reason"`
 		} `json:"blockedRead"`

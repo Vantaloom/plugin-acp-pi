@@ -43,18 +43,19 @@ func piAdapterSpec() adapterkit.Spec {
 		SupportsOfficialSubscription: false,
 		HasBuiltinACPBridge:          true,
 		DispatchesHostSubagents:      true,
+		AcceptsContextGuardian:       true,
 		// pi reads ~/.agents/skills from the real home on every track: those skills are not injected again.
 		KeepsOwnSkillsAllTracks: true,
 		ResolveDownload:         resolvePiDownload,
 		InstallSources:          piInstallSources,
 		// L42: the bridge's tested minimum; the version is asked through the same per-binary cache as launches.
-		MinVersion:      bridge.MinPiVersion,
-		VersionedBins:   []string{"pi"},
-		ProbeVersion:    func(ctx context.Context, path string) (string, error) { return piVersionOf(ctx, path, nil) },
-		InstallHint:     "npm i -g @earendil-works/pi-coding-agent",
-		ExtraSearchDirs: piExtraSearchDirs,
-		BinarySubdirs:   []string{"pi"},
-		DefaultTrackMode:        acphostv1.AgentTrackMode_AGENT_TRACK_MODE_CUSTOM_GATEWAY,
+		MinVersion:       bridge.MinPiVersion,
+		VersionedBins:    []string{"pi"},
+		ProbeVersion:     func(ctx context.Context, path string) (string, error) { return piVersionOf(ctx, path, nil) },
+		InstallHint:      "npm i -g @earendil-works/pi-coding-agent",
+		ExtraSearchDirs:  piExtraSearchDirs,
+		BinarySubdirs:    []string{"pi"},
+		DefaultTrackMode: acphostv1.AgentTrackMode_AGENT_TRACK_MODE_CUSTOM_GATEWAY,
 		// The bridge writes the prior rounds into a pi session file pi opens natively (bridge/session.go relaySession).
 		CustomRelayStrategy: acphostv1.HistoryRelayStrategy_HISTORY_RELAY_STRATEGY_NATIVE_IN_MEMORY,
 		// pi reads AGENTS.override.md / AGENTS.md / CLAUDE.md per folder; the override wins within its folder.

@@ -106,7 +106,7 @@ func (b *Bridge) registerHandlers() {
 		caps := &acp.AgentCapabilities{
 			PromptCapabilities: &acp.PromptCapabilities{Image: true, EmbeddedContext: true},
 			// pi connects the host's MCP itself, over streamable HTTP.
-			McpCapabilities:     &acp.McpCapabilities{HTTP: true},
+			McpCapabilities: &acp.McpCapabilities{HTTP: true},
 			SessionCapabilities: map[string]any{
 				"close":    map[string]any{},
 				"rollback": map[string]any{},
