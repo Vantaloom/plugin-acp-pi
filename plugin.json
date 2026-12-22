@@ -1,13 +1,19 @@
 {
   "id": "official.acp-pi",
-  "name": "ACP 适配器 · pi",
-  "version": "1.0.1",
+  "name": "pi",
+  "version": "1.1.0",
+  "api": "1.0",
   "publisher": "Vantaloom",
   "official": true,
-  "defaultEnabled": true,
   "category": "expert",
-  "summary": "pi 智能体独立 ACP 适配器（全模型池支持与 Vantaloom 原生子代理编排）",
-  "description": "pi 智能体独立 ACP 适配器（全模型池支持与 Vantaloom 原生子代理编排）",
+  "summary": "在工作台里使用 pi 智能体",
+  "description": "把 pi 接进工作台。模型网关里的模型都能用，子代理由 Vantaloom 编排。已有的 pi 会话可以导入后接着聊。",
+  "permissions": [
+    "process",
+    "filesystem",
+    "network"
+  ],
+  "defaultEnabled": true,
   "hue": 142,
   "hasSettings": true,
   "routes": [],
@@ -15,11 +21,6 @@
     "acp.adapter.pi"
   ],
   "optionalInject": [],
-  "permissions": [
-    "process",
-    "filesystem",
-    "network"
-  ],
   "frontend": {
     "entry": "web/index.mjs"
   }
