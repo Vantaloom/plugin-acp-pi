@@ -160,7 +160,7 @@ func TestE2EFailedRoundRollback(t *testing.T) {
 	e.host.mu.Unlock()
 	e.mustRound("r4", "long work EPSILON")
 	hold := make(chan struct{})
-	task.steps = []fakeReply{{hold: hold}}
+	task.steps = []fakeReply{{hold: hold, text: "working on it"}}
 	go func() {
 		_ = e.call(acp.MethodSessionSteer, acp.SessionSteerParams{SessionID: e.session, Prompt: []acp.ContentBlock{acp.TextBlock("STEERED")}}, nil)
 		close(hold)
