@@ -113,17 +113,7 @@ func (s *session) askPermission(ctx context.Context, raw json.RawMessage) (any, 
 	if run := s.tools[req.ToolCallID]; run != nil && run.path != "" {
 		call.Locations = []acp.ToolCallLocation{{Path: run.path}}
 	}
-	// While the host decides, this call can be reflected on (reflection.go).
-	if s.waitingPermission == nil {
-		s.waitingPermission = map[string]bool{}
-	}
-	s.waitingPermission[req.ToolCallID] = true
 	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.waitingPermission, req.ToolCallID)
-		s.mu.Unlock()
-	}()
 	var res acp.RequestPermissionResult
 	if err := s.b.callHost(ctx, acp.MethodSessionRequestPermission, acp.RequestPermissionParams{
 		SessionID: s.id,

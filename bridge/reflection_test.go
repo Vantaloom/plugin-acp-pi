@@ -107,8 +107,8 @@ func (f *fakeReflectPi) start(t *testing.T, s *session) {
 
 func newReflectSession(t *testing.T, f *fakeReflectPi) *session {
 	b := New(strings.NewReader(""), io.Discard, Options{})
-	s := &session{b: b, id: "s1", tools: map[string]*toolRun{}, inflight: map[string]context.CancelFunc{},
-		waitingPermission: map[string]bool{"call_1": true}, reflectCommand: true, turn: &turn{done: make(chan turnOutcome, 1)}}
+	s := &session{b: b, id: "s1", tools: map[string]*toolRun{"call_1": {name: "bash"}}, inflight: map[string]context.CancelFunc{},
+		reflectCommand: true, turn: &turn{done: make(chan turnOutcome, 1)}}
 	f.stopped = make(chan struct{})
 	f.start(t, s)
 	return s
@@ -142,7 +142,7 @@ func TestPiReflectionThroughTheExtensionCommand(t *testing.T) {
 	}
 }
 
-// Only a call that waits for its permission answer, and only with the extension's command loaded (otherwise
+// Only a call pi is still at, and only with the extension's command loaded (otherwise
 // "/vantaloom-reflect" would be queued into the turn as a user message).
 func TestPiReflectionPreconditions(t *testing.T) {
 	f := &fakeReflectPi{answer: map[string]any{"text": "x"}}

@@ -13,7 +13,7 @@ import (
 )
 
 // L75 danger reflection, pi natively. The host asks (`_vantaloom/danger_reflection/ask`) while a tool call waits for
-// its permission answer. The bridge cannot call into the extension, but pi runs an extension command at once even in
+// its permission answer, or while pi waits for a tool of Vantaloom's. The bridge cannot call into the extension, but pi runs an extension command at once even in
 // the middle of a run, without adding anything to the session: the bridge sends `/vantaloom-reflect <id>` over RPC
 // `prompt`; the command fetches the question ("reflection"), asks the same model once on the transcript pi last sent
 // it with the question appended, and hands back the reply ("reflected"). A stop or a timeout sends
@@ -49,16 +49,30 @@ func (p *pendingReflection) deliver(a reflectionAnswer) {
 	}
 }
 
+// awaitCall reports whether the call can be reflected on: pi is at it, waiting for a permission or for the tool's
+// result ("": no call, the end of a turn). pi sends a call to Vantaloom's MCP server and its own report of it to us at
+// the same moment, so the report may still be on its way.
+func (s *session) awaitCall(ctx context.Context, id string) bool {
+	const reportDelay = 2 * time.Second
+	for deadline := time.Now().Add(reportDelay); ; {
+		s.mu.Lock()
+		running, completed, open := s.turn != nil, s.completedTurns > 0, s.tools[id] != nil
+		s.mu.Unlock()
+		if id == "" {
+			return !running && completed
+		}
+		if open || !running || time.Now().After(deadline) || ctx.Err() != nil {
+			return open && running
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // reflect runs one reflection for the host.
 func (s *session) reflect(ctx context.Context, p acp.DangerReflectionParams) acp.DangerReflectionResult {
-	s.mu.Lock()
 	toolCallID := strings.TrimSpace(p.ToolCallID)
-	ready := false
-	if toolCallID == "" {
-		ready = s.turn == nil && s.completedTurns > 0
-	} else {
-		ready = s.turn != nil && s.waitingPermission[toolCallID]
-	}
+	ready := s.awaitCall(ctx, toolCallID)
+	s.mu.Lock()
 	switch {
 	case !s.reflectCommand:
 		s.mu.Unlock()
@@ -68,7 +82,7 @@ func (s *session) reflect(ctx context.Context, p acp.DangerReflectionParams) acp
 		if toolCallID == "" {
 			return acp.DangerReflectionResult{Unsupported: "这个会话此刻没有已完成的一轮可供反思"}
 		}
-		return acp.DangerReflectionResult{Unsupported: "这条调用此刻没有在等待执行"}
+		return acp.DangerReflectionResult{Unsupported: "pi 这一轮里没有这条还没做完的调用（" + toolCallID + "）"}
 	case s.reflection != nil:
 		s.mu.Unlock()
 		return acp.DangerReflectionResult{Error: "这个会话里已有一次反思在进行"}

@@ -48,13 +48,12 @@ type session struct {
 	tools         map[string]*toolRun
 	inflight      map[string]context.CancelFunc // extension asks being answered, by request id
 	commands      []acp.AvailableCommand
-	// Danger reflection (reflection.go): the extension's reflection command is loaded; the tool calls whose permission
-	// the host is deciding right now; the one reflection running; completedTurns > 0 allows L82 post-turn reflection.
-	reflectCommand    bool
-	waitingPermission map[string]bool
-	completedTurns    uint64
-	reflection        *pendingReflection
-	reflectionSeq     uint64
+	// Danger reflection (reflection.go): the extension's reflection command is loaded; the one reflection running;
+	// completedTurns > 0 allows L82 post-turn reflection.
+	reflectCommand bool
+	completedTurns uint64
+	reflection     *pendingReflection
+	reflectionSeq  uint64
 	// Where the rounds began (rollback.go), and the newest pi entry seen so far.
 	rounds      []roundStart
 	entryCursor string
@@ -117,8 +116,7 @@ func (b *Bridge) newSession(ctx context.Context, p acp.SessionNewParams) (*sessi
 	}
 
 	var err error
-	s := &session{b: b, cwd: cwd, version: version, tools: map[string]*toolRun{}, inflight: map[string]context.CancelFunc{},
-		waitingPermission: map[string]bool{}}
+	s := &session{b: b, cwd: cwd, version: version, tools: map[string]*toolRun{}, inflight: map[string]context.CancelFunc{}}
 	env := append(os.Environ(), "PI_OFFLINE=1", "PI_SKIP_VERSION_CHECK=1")
 
 	mcpEnv, err := writeMCPConfig(opts.AgentDir, p.McpServers)
