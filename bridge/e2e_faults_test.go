@@ -14,28 +14,35 @@ import (
 // What a model service does wrong in the middle of a round: pi retries what can be retried, says what went wrong
 // otherwise, and the next round goes on from the work already done either way.
 func TestE2EModelServiceFaults(t *testing.T) {
+	const gatewayCut = "stream_interrupted: upstream SSE stream disconnected mid-output: unexpected EOF"
 	const tooLong = "This model's maximum context length is 64000 tokens. However, your messages resulted in 70000 tokens."
 	for name, c := range map[string]struct {
 		faults []fakeReply
 		want   string // part of the error; "" = the round comes through
 	}{
-		"cut once":        {faults: []fakeReply{{text: "half an answer", cut: true}}},
-		"429 once":        {faults: []fakeReply{{status: 429}}},
-		"503 twice":       {faults: []fakeReply{{status: 503}, {status: 503}}},
-		"always 503":      {faults: slices.Repeat([]fakeReply{{status: 503}}, 40), want: "scripted failure 503"},
-		"always cut":      {faults: slices.Repeat([]fakeReply{{text: "half an answer", cut: true}}, 40), want: "connection was closed"},
-		"context too big": {faults: []fakeReply{{status: 400, failure: tooLong}}},
-		"empty answer":    {faults: []fakeReply{{}}},
+		"cut once":           {faults: []fakeReply{{text: "half an answer", cut: true}}},
+		"429 once":           {faults: []fakeReply{{status: 429}}},
+		"503 twice":          {faults: []fakeReply{{status: 503}, {status: 503}}},
+		"always 503":         {faults: slices.Repeat([]fakeReply{{status: 503}}, 40), want: "scripted failure 503"},
+		"always cut":         {faults: slices.Repeat([]fakeReply{{text: "half an answer", cut: true}}, 40), want: "connection was closed"},
+		"context too big":    {faults: []fakeReply{{status: 400, failure: tooLong}}},
+		"empty answer":       {faults: []fakeReply{{}}},
+		"gateway cut":        {faults: []fakeReply{{text: "half an answer", broken: gatewayCut}, {text: "half an answer", broken: gatewayCut}}},
+		"always gateway cut": {faults: slices.Repeat([]fakeReply{{text: "half an answer", broken: gatewayCut}}, 40), want: "disconnected mid-output"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := startE2E(t, e2eConfig{settings: map[string]any{"retry": map[string]any{"baseDelayMs": 10}}})
 			task := &longTask{}
 			e.llm.setRespond(task.respond)
-			task.steps = append(e.reads(4), c.faults...)
+			steps := e.reads(5)
+			task.steps = append(append(steps[:4:4], c.faults...), steps[4])
 			err := e.round("r1", "read every part ALPHA")
 			t.Logf("%v after %d requests; retries reported: %d", err, e.llm.count(), len(e.host.all(kindIs("api_retry"))))
 			if (c.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.want)) {
 				t.Fatalf("want %q, got %v\n%s", c.want, err, e.host.dump())
+			}
+			if got := requestText(e.llm.last()); err == nil && !strings.Contains(got, "file 5 line 5") {
+				t.Fatalf("the round ended before its work was done")
 			}
 			task.steps = nil
 			e.mustRound("r2", "go on BETA")

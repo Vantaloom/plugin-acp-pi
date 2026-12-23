@@ -7,6 +7,7 @@
 //   before_agent_start   → "turn": a /plan turn narrows the tools to read-only ones; the next turn restores them
 //   turn_end             → "inbox" (step): what the user sent meanwhile goes into the context before the next request
 //   agent_before_settle  → "inbox" (end): something arrived as pi was about to stop → it carries on in the same turn
+//   message_end          → an answer that broke off or is empty becomes a failure pi repeats by itself
 //   registered tools     → "tool": Vantaloom's session tools (plan, questions, sub-agents) run in the bridge
 //   /vantaloom-reflect   → "reflection" / "reflected": a danger reflection (L75), started by the bridge over RPC
 //                          `prompt` (an extension command runs at once, even mid-run, and adds nothing to the session)
@@ -214,6 +215,24 @@ export default function (pi) {
 		lastRequest = event.messages;
 		lastSettled = null;
 		return undefined;
+	});
+
+	// pi repeats a request when it knows the words of the failure. It does not know the gateway's for a connection that
+	// broke in the middle of an answer, and it takes an empty answer for the end of the task. The second empty answer in
+	// a row stands.
+	const knownToPass = "stream disconnected before completion: ";
+	let emptyBefore = false;
+	pi.on("message_end", (event) => {
+		const message = event.message;
+		if (message?.role !== "assistant") return undefined;
+		if (message.stopReason === "error" && /stream_interrupted|disconnected mid-output/i.test(message.errorMessage ?? "")) {
+			return { message: { ...message, errorMessage: knownToPass + message.errorMessage } };
+		}
+		if (message.stopReason !== "stop") return undefined;
+		const empty = !(message.content ?? []).some((part) => part.type === "toolCall" || (part.type === "text" && part.text?.trim()));
+		const again = empty && !emptyBefore;
+		emptyBefore = again;
+		return again ? { message: { ...message, stopReason: "error", errorMessage: knownToPass + "模型没有返回内容" } } : undefined;
 	});
 
 	const reflections = new Map(); // reflection id -> AbortController
