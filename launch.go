@@ -106,7 +106,13 @@ func customizePiLaunch(ctx context.Context, req *acphostv1.PrepareLaunchRequest,
 	draft.Env = append(draft.Env, models.env...)
 
 	if len(req.GetPriorRounds()) > 0 {
-		raw, err := bridge.EncodeRounds(req.GetPriorRounds())
+		window := uint64(0)
+		for _, m := range req.GetConversationModels() {
+			if m.GetId() == req.GetModelId() {
+				window = m.GetContextWindow()
+			}
+		}
+		raw, err := bridge.EncodeRounds(bridge.FitRounds(req.GetPriorRounds(), window))
 		if err != nil {
 			return err
 		}
