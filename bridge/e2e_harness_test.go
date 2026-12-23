@@ -36,6 +36,8 @@ type fakeReply struct {
 	tools    []fakeToolCall
 	hold     chan struct{} // the reply waits for this to close (a turn that is still "thinking")
 	status   int           // non-zero: answer with this HTTP status and an error body
+	cut      bool          // the connection breaks after half the text
+	failure  string        // the error's text (default "scripted failure <status>")
 }
 
 type fakeLLM struct {
@@ -46,6 +48,8 @@ type fakeLLM struct {
 	next     int
 	requests []map[string]any
 	arrived  chan struct{}
+	// respond, when set, answers instead of the script, and the usage it reports is the request's own size.
+	respond func(req map[string]any) fakeReply
 }
 
 func newFakeLLM(t *testing.T, script ...fakeReply) *fakeLLM {
@@ -67,7 +71,10 @@ func (f *fakeLLM) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.requests = append(f.requests, body)
 	var rep fakeReply
-	if f.next < len(f.script) {
+	used := 1200
+	if f.respond != nil {
+		rep, used = f.respond(body), requestTokens(body)
+	} else if f.next < len(f.script) {
 		rep = f.script[f.next]
 		f.next++
 	} else {
@@ -78,7 +85,11 @@ func (f *fakeLLM) serve(w http.ResponseWriter, r *http.Request) {
 	if rep.status != 0 {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(rep.status)
-		_, _ = fmt.Fprintf(w, `{"error":{"message":"scripted failure %d","type":"server_error"}}`, rep.status)
+		msg := rep.failure
+		if msg == "" {
+			msg = fmt.Sprintf("scripted failure %d", rep.status)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": msg, "type": "server_error"}})
 		return
 	}
 	if rep.hold != nil {
@@ -105,6 +116,9 @@ func (f *fakeLLM) serve(w http.ResponseWriter, r *http.Request) {
 	if rep.text != "" {
 		half := len(rep.text) / 2
 		send(map[string]any{"role": "assistant", "content": rep.text[:half]}, nil)
+		if rep.cut {
+			panic(http.ErrAbortHandler)
+		}
 		send(map[string]any{"content": rep.text[half:]}, nil)
 	}
 	finish := "stop"
@@ -120,7 +134,7 @@ func (f *fakeLLM) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	send(map[string]any{}, finish)
 	usage, _ := json.Marshal(map[string]any{"id": "c", "object": "chat.completion.chunk", "choices": []any{},
-		"usage": map[string]any{"prompt_tokens": 1200, "completion_tokens": 34, "total_tokens": 1234}})
+		"usage": map[string]any{"prompt_tokens": used, "completion_tokens": 34, "total_tokens": used + 34}})
 	_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", usage)
 }
 
@@ -142,6 +156,27 @@ func (f *fakeLLM) request(i int) map[string]any {
 		}
 	}
 }
+
+func (f *fakeLLM) setRespond(respond func(map[string]any) fakeReply) {
+	f.mu.Lock()
+	f.respond = respond
+	f.mu.Unlock()
+}
+
+// last is the newest request that offers tools: the agent's own, not a summary.
+func (f *fakeLLM) last() map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := len(f.requests) - 1; i >= 0; i-- {
+		if len(requestTools(f.requests[i])) > 0 {
+			return f.requests[i]
+		}
+	}
+	f.t.Fatal("the model was never asked")
+	return nil
+}
+
+func requestTokens(r map[string]any) int { return len(requestText(r)) / 4 }
 
 func (f *fakeLLM) count() int {
 	f.mu.Lock()

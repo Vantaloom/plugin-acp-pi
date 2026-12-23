@@ -95,7 +95,7 @@ func (s *session) reflect(ctx context.Context, p acp.DangerReflectionParams) acp
 		// pi answers the prompt once the command has finished (its handler awaits the model).
 		cctx, done := context.WithTimeout(context.Background(), timeout+30*time.Second)
 		defer done()
-		raw, err := s.pi.call(cctx, map[string]any{"type": "prompt", "message": "/" + reflectCommandName + " " + pr.id})
+		raw, err := s.agent().call(cctx, map[string]any{"type": "prompt", "message": "/" + reflectCommandName + " " + pr.id})
 		if err != nil {
 			pr.deliver(reflectionAnswer{Error: "start the reflection in pi: " + err.Error()})
 			return
@@ -127,7 +127,7 @@ func (s *session) stopReflection(id string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if _, err := s.pi.call(ctx, map[string]any{"type": "prompt", "message": "/" + reflectStopCommandName + " " + id}); err != nil {
+		if _, err := s.agent().call(ctx, map[string]any{"type": "prompt", "message": "/" + reflectStopCommandName + " " + id}); err != nil {
 			log.Printf("[acp-pi] stop the reflection %s: %v", id, err)
 		}
 	}()

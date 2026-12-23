@@ -36,7 +36,7 @@ func (s *session) onUIRequest(req uiRequest) {
 		fallthrough
 	case "select", "confirm", "editor":
 		log.Printf("[acp-pi] dismissed a pi dialog Vantaloom does not answer: %s %q", req.Method, req.Title)
-		_ = s.pi.cancelUI(req.ID)
+		_ = s.agent().cancelUI(req.ID)
 	case "notify":
 		if req.NotifyType == "error" || req.NotifyType == "warning" {
 			log.Printf("[acp-pi] pi %s: %s", req.NotifyType, req.Message)
@@ -83,7 +83,7 @@ func (s *session) answer(id, method, request string) {
 		reply = map[string]any{"error": err.Error()}
 	}
 	raw, _ := json.Marshal(reply)
-	if werr := s.pi.respondUI(id, string(raw)); werr != nil {
+	if werr := s.agent().respondUI(id, string(raw)); werr != nil {
 		log.Printf("[acp-pi] answer pi's %s request: %v", method, werr)
 	}
 }

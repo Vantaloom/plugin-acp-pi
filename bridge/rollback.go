@@ -3,17 +3,25 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log"
+	"slices"
 	"strings"
 	"time"
 
 	"vantaloom.dev/sdk/go/acp"
 )
 
+// Taking rounds back, pi natively: `fork` starts a new branch from right before a user message, with everything
+// earlier as it was (compactions, thinking, tool results). Where a round began is noted when it begins, not when it
+// ends well: a failed or stopped round is the one most often retried.
+
 const methodSessionRollback = "session/rollback"
 
-type piRoundEntry struct {
-	RoundID string
-	EntryID string
+// roundStart is where a round begins in pi's session.
+type roundStart struct {
+	roundID string
+	after   string // the newest entry before the round ("": the session was empty)
 }
 
 type sessionRollbackParams struct {
@@ -29,118 +37,130 @@ type sessionRollbackResult struct {
 	Handled bool `json:"handled"`
 }
 
-// recordCompletedRound queries Pi's official `get_fork_messages` RPC after a clean turn and records the
-// latest user message's native `entryId` in memory for exact `session/rollback` targeting.
-// Zero sidecar files are written to disk; cold restarts rebuild from `plugins/conversations`.
-func (s *session) recordCompletedRound(ctx context.Context, roundID string) {
-	roundID = strings.TrimSpace(roundID)
-	if roundID == "" || s.pi == nil {
-		return
-	}
-	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	data, err := s.pi.call(qCtx, map[string]any{"type": "get_fork_messages"})
-	if err != nil {
-		return
-	}
-	var payload struct {
-		Messages []struct {
-			EntryID string `json:"entryId"`
-		} `json:"messages"`
-	}
-	if json.Unmarshal(data, &payload) != nil || len(payload.Messages) == 0 {
-		return
-	}
-	latestEntryID := strings.TrimSpace(payload.Messages[len(payload.Messages)-1].EntryID)
-	if latestEntryID == "" {
-		return
-	}
+type piEntry struct {
+	Type    string `json:"type"`
+	ID      string `json:"id"`
+	Message struct {
+		Role string `json:"role"`
+	} `json:"message"`
+}
 
+// entriesAfter lists pi's session entries written after one ("" = all).
+func entriesAfter(ctx context.Context, pi *piProc, after string) ([]piEntry, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := map[string]any{"type": "get_entries"}
+	if after != "" {
+		cmd["since"] = after
+	}
+	raw, err := pi.call(ctx, cmd)
+	if err != nil {
+		return nil, err
+	}
+	var res struct {
+		Entries []piEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, fmt.Errorf("read pi's session entries: %w", err)
+	}
+	return res.Entries, nil
+}
+
+// beginRound notes where the round about to be sent begins. A round sent again keeps its first beginning.
+func (s *session) beginRound(ctx context.Context, pi *piProc, roundID string) error {
+	if roundID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	after := s.entryCursor
+	s.mu.Unlock()
+	entries, err := entriesAfter(ctx, pi, after)
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 {
+		after = entries[len(entries)-1].ID
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := len(s.roundEntries) - 1; i >= 0; i-- {
-		if s.roundEntries[i].RoundID == roundID {
-			s.roundEntries[i].EntryID = latestEntryID
-			s.roundEntries = s.roundEntries[:i+1]
-			return
-		}
+	s.entryCursor = after
+	if !slices.ContainsFunc(s.rounds, func(r roundStart) bool { return r.roundID == roundID }) {
+		s.rounds = append(s.rounds, roundStart{roundID: roundID, after: after})
 	}
-	s.roundEntries = append(s.roundEntries, piRoundEntry{
-		RoundID: roundID,
-		EntryID: latestEntryID,
-	})
+	return nil
 }
 
 func (b *Bridge) handleSessionRollback(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p sessionRollbackParams
 	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, &acp.RPCError{Code: acp.CodeInvalidParams, Message: err.Error()}
+		return nil, invalidParams(err)
 	}
-	sid := strings.TrimSpace(p.SessionID)
-	if sid == "" {
+	if strings.TrimSpace(p.SessionID) == "" {
 		return nil, &acp.RPCError{Code: acp.CodeInvalidParams, Message: "sessionId is required"}
 	}
-	b.mu.Lock()
-	s := b.sessions[sid]
-	b.mu.Unlock()
-	if s == nil || s.pi == nil {
+	s := b.lookup(p.SessionID)
+	if s == nil {
 		return sessionRollbackResult{Handled: false}, nil
 	}
-
 	s.mu.Lock()
-	if s.turn != nil {
-		s.mu.Unlock()
+	busy := s.turn != nil
+	s.mu.Unlock()
+	if busy {
 		return nil, &acp.RPCError{Code: acp.CodeInvalidParams, Message: "cannot rollback while turn is active"}
 	}
-	targetEntryID := ""
-	newLen := -1
-	noop := false
-	rid := strings.TrimSpace(p.RoundID)
-	if rid != "" {
-		for i := len(s.roundEntries) - 1; i >= 0; i-- {
-			if s.roundEntries[i].RoundID == rid {
-				if p.Inclusive {
-					// Pi's official `fork(entryId)` creates a new branch pointing to the parent of `entryId`
-					// (dropping `entryId` and all subsequent turns while preserving exact prior entries & thinking).
-					targetEntryID = s.roundEntries[i].EntryID
-					newLen = i
-				} else if i+1 < len(s.roundEntries) {
-					targetEntryID = s.roundEntries[i+1].EntryID
-					newLen = i + 1
-				} else {
-					// Exclusive rollback to the latest completed round drops 0 turns — already at exact state.
-					noop = true
-				}
-				break
-			}
+	// Not handled: the host starts pi again with the rounds that stay.
+	handled, err := s.rollBack(ctx, strings.TrimSpace(p.RoundID), p.Inclusive)
+	if err != nil {
+		log.Printf("[acp-pi] go back to round %s: %v", p.RoundID, err)
+	}
+	return sessionRollbackResult{Handled: handled}, nil
+}
+
+// rollBack drops the rounds after one (and that one, when inclusive). false: this pi does not know the round.
+func (s *session) rollBack(ctx context.Context, roundID string, inclusive bool) (bool, error) {
+	pi, err := s.liveAgent(ctx)
+	if err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	keep := slices.IndexFunc(s.rounds, func(r roundStart) bool { return r.roundID == roundID })
+	if keep >= 0 && !inclusive {
+		keep++
+	}
+	if keep < 0 || keep == len(s.rounds) {
+		s.mu.Unlock()
+		return keep >= 0, nil // past the newest round: nothing to drop
+	}
+	from := s.rounds[keep]
+	s.mu.Unlock()
+
+	entries, err := entriesAfter(ctx, pi, from.after)
+	if err != nil {
+		return false, err
+	}
+	first := slices.IndexFunc(entries, func(e piEntry) bool { return e.Type == "message" && e.Message.Role == "user" })
+	if first >= 0 {
+		fctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		raw, err := pi.call(fctx, map[string]any{"type": "fork", "entryId": entries[first].ID})
+		if err != nil {
+			return false, err
+		}
+		var res struct {
+			Cancelled bool `json:"cancelled"`
+		}
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return false, fmt.Errorf("read pi's fork answer: %w", err)
+		}
+		if res.Cancelled {
+			return false, fmt.Errorf("an extension refused the fork")
+		}
+		if _, err := s.readState(ctx); err != nil {
+			return false, err
 		}
 	}
-	s.mu.Unlock()
-
-	if noop {
-		return sessionRollbackResult{Handled: true}, nil
-	}
-	if targetEntryID == "" || newLen < 0 {
-		return sessionRollbackResult{Handled: false}, nil
-	}
-
-	fCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	data, err := s.pi.call(fCtx, map[string]any{"type": "fork", "entryId": targetEntryID})
-	if err != nil {
-		return sessionRollbackResult{Handled: false}, nil
-	}
-	var res struct {
-		Cancelled bool `json:"cancelled"`
-	}
-	if len(data) > 0 && json.Unmarshal(data, &res) == nil && res.Cancelled {
-		return sessionRollbackResult{Handled: false}, nil
-	}
-
 	s.mu.Lock()
-	if newLen >= 0 && newLen <= len(s.roundEntries) {
-		s.roundEntries = s.roundEntries[:newLen]
-	}
+	s.rounds, s.entryCursor = s.rounds[:keep], from.after
 	s.mu.Unlock()
-	return sessionRollbackResult{Handled: true}, nil
+	return true, nil
 }

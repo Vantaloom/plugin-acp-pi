@@ -44,7 +44,7 @@ func (s *session) inspect() acp.SessionInspectResult {
 func (s *session) declaredTools() ([]string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	raw, err := s.pi.call(ctx, map[string]any{"type": "get_entries"})
+	raw, err := s.agent().call(ctx, map[string]any{"type": "get_entries"})
 	if err != nil {
 		return nil, false
 	}

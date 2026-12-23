@@ -34,7 +34,7 @@ var bridgeCommands = []acp.AvailableCommand{
 func (s *session) announceCommands(ctx context.Context) {
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	raw, err := s.pi.call(cctx, map[string]any{"type": "get_commands"})
+	raw, err := s.agent().call(cctx, map[string]any{"type": "get_commands"})
 	if err != nil {
 		log.Printf("[acp-pi] list pi's commands: %v", err)
 		return

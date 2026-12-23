@@ -18,7 +18,8 @@ type turn struct {
 	done     chan turnOutcome
 	once     sync.Once
 	started  time.Time
-	stopping bool // the host asked to stop it
+	pi       *piProc // the process it runs in
+	stopping bool    // the host asked to stop it
 
 	// What the turn's assistant messages said: the last one's stop reason and error, and the final error of an
 	// automatic retry that gave up.
@@ -112,11 +113,23 @@ func (s *session) prompt(ctx context.Context, p acp.SessionPromptParams) (any, e
 		s.mu.Unlock()
 	}()
 
+	pi, err := s.liveAgent(ctx)
+	if err != nil {
+		return nil, internalError(err.Error())
+	}
+	s.mu.Lock()
+	t.pi = pi
+	s.mu.Unlock()
+	roundID, _ := p.Meta["roundId"].(string)
+	if err := s.beginRound(ctx, pi, strings.TrimSpace(roundID)); err != nil {
+		return nil, internalError(err.Error())
+	}
+
 	cmd := map[string]any{"type": "prompt", "message": text}
 	if len(images) > 0 {
 		cmd["images"] = images
 	}
-	raw, err := s.pi.call(ctx, cmd)
+	raw, err := pi.call(ctx, cmd)
 	if err != nil {
 		return nil, internalError(err.Error())
 	}
@@ -140,20 +153,12 @@ func (s *session) prompt(ctx context.Context, p acp.SessionPromptParams) (any, e
 			return acp.SessionPromptResult{StopReason: "cancelled"}, nil
 		}
 	}
-	roundID := ""
-	if p.Meta != nil {
-		if rid, ok := p.Meta["roundId"].(string); ok {
-			roundID = strings.TrimSpace(rid)
-		}
-	}
-
 	switch {
 	case out.err != nil:
 		return nil, internalError(out.err.Error())
 	case out.aborted:
 		return acp.SessionPromptResult{StopReason: "cancelled"}, nil
 	default:
-		s.recordCompletedRound(ctx, roundID)
 		return acp.SessionPromptResult{StopReason: "end_turn"}, nil
 	}
 }
@@ -197,7 +202,7 @@ func (s *session) steer(ctx context.Context, blocks []acp.ContentBlock) bool {
 	}
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	_, err := s.pi.call(sctx, cmd)
+	_, err := s.agent().call(sctx, cmd)
 	return err == nil
 }
 
@@ -228,17 +233,18 @@ func (s *session) cancel() {
 	if t == nil {
 		return
 	}
+	pi := s.agent()
 	go func() {
 		ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 		defer done()
-		if _, err := s.pi.call(ctx, map[string]any{"type": "clear_queue"}); err != nil {
+		if _, err := pi.call(ctx, map[string]any{"type": "clear_queue"}); err != nil {
 			log.Printf("[acp-pi] clear the queue before stopping: %v", err)
 		}
-		if _, err := s.pi.call(ctx, map[string]any{"type": "abort"}); err != nil {
+		if _, err := pi.call(ctx, map[string]any{"type": "abort"}); err != nil {
 			log.Printf("[acp-pi] abort: %v", err)
 		}
 		if !since.IsZero() {
-			if n, err := s.pi.mp.KillStartedSince(since); err != nil {
+			if n, err := pi.mp.KillStartedSince(since); err != nil {
 				log.Printf("[acp-pi] end the stopped commands' processes: %v", err)
 			} else if n > 0 {
 				log.Printf("[acp-pi] ended %d process(es) the stopped commands left behind", n)
@@ -260,10 +266,14 @@ func (s *session) compact(ctx context.Context, instructions string) (any, error)
 	if strings.TrimSpace(instructions) != "" {
 		cmd["customInstructions"] = instructions
 	}
-	raw, err := s.pi.call(ctx, cmd)
+	pi, err := s.liveAgent(ctx)
+	if err != nil {
+		return nil, internalError(err.Error())
+	}
+	raw, err := pi.call(ctx, cmd)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
-			_, _ = s.pi.call(context.Background(), map[string]any{"type": "abort"})
+			_, _ = pi.call(context.Background(), map[string]any{"type": "abort"})
 			return nil, &acp.RPCError{Code: acp.CodeRequestCancelled, Message: "cancelled"}
 		}
 		return nil, internalError(err.Error())
@@ -273,7 +283,10 @@ func (s *session) compact(ctx context.Context, instructions string) (any, error)
 		TokensBefore uint64 `json:"tokensBefore"`
 	}
 	_ = json.Unmarshal(raw, &res)
+	s.mu.Lock()
+	summary := firstNonEmpty(s.compactionSummary, res.Summary)
+	s.mu.Unlock()
 	// pi's tokensBefore is its measured context; what follows the compaction is only an estimate until the next
 	// model response, so no post count is reported.
-	return acp.SessionCompactResult{Compacted: true, PreTokens: res.TokensBefore, ContextWindowTokens: window, SummaryMessage: res.Summary}, nil
+	return acp.SessionCompactResult{Compacted: true, PreTokens: res.TokensBefore, ContextWindowTokens: window, SummaryMessage: summary}, nil
 }

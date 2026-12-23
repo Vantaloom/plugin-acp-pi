@@ -22,11 +22,11 @@ import (
 
 // session is one ACP session: one pi process and what the bridge tracks of it.
 type session struct {
-	b      *Bridge
-	id     string
-	cwd    string
-	pi     *piProc
-	stopPi context.CancelFunc
+	b       *Bridge
+	id      string
+	cwd     string
+	launch  piSpec // how pi is started, without the session to open
+	startMu sync.Mutex
 
 	appendPrompt string
 	nativeTools  []string // pi's own tools this pi was started with ("" when stripped)
@@ -34,6 +34,10 @@ type session struct {
 	version      string
 
 	mu            sync.Mutex
+	pi            *piProc
+	sessionFile   string // pi's own file of this session
+	answered      bool   // pi has a finished answer, so the file must exist
+	closed        bool
 	modelID       string
 	effort        string
 	defaultEffort string
@@ -51,7 +55,11 @@ type session struct {
 	completedTurns    uint64
 	reflection        *pendingReflection
 	reflectionSeq     uint64
-	roundEntries      []piRoundEntry
+	// Where the rounds began (rollback.go), and the newest pi entry seen so far.
+	rounds      []roundStart
+	entryCursor string
+	// The summary of the newest compaction as it was reported, for the /compact request that asked for it.
+	compactionSummary string
 }
 
 // toolRun is a tool call pi is executing.
@@ -72,6 +80,8 @@ const (
 	mcpFile       = "mcp.json"
 	sessionsDir   = "sessions"
 	hostMCPName   = "vantaloom"
+	// stopGrace is how long pi gets to end in order before it is killed.
+	stopGrace = 3 * time.Second
 	// mcpHeaderEnv names the environment variables carrying the host MCP's request headers (values never on disk).
 	mcpHeaderEnv = "VTL_PI_MCP_HEADER_"
 )
@@ -144,43 +154,16 @@ func (b *Bridge) newSession(ctx context.Context, p acp.SessionNewParams) (*sessi
 		args = append(args, "--tools", "+grep,+find,+ls")
 		s.nativeTools = []string{"read", "bash", "edit", "write", "grep", "find", "ls"}
 	}
+	relayed := ""
 	if opts.RelayRounds != "" {
-		path, err := relaySession(opts.AgentDir, opts.RelayRounds, cwd, opts.Provider)
-		if err != nil {
+		if relayed, err = relaySession(opts.AgentDir, opts.RelayRounds, cwd, opts.Provider); err != nil {
 			return nil, err
 		}
-		args = append(args, "--session", path)
 	}
-
-	piCtx, cancel := context.WithCancel(context.Background())
-	s.stopPi = cancel
-	args = append(slices.Clone(opts.PrefixArgs), args...)
-	s.pi, err = startPi(piCtx, piSpec{Path: opts.PiPath, Args: args, Dir: cwd, Env: env}, s.onEvent, s.onUIRequest)
+	s.launch = piSpec{Path: opts.PiPath, Args: append(slices.Clone(opts.PrefixArgs), args...), Dir: cwd, Env: env}
+	state, err := s.startAgent(ctx, relayed)
 	if err != nil {
-		cancel()
 		return nil, err
-	}
-	go func() {
-		<-s.pi.done
-		s.onExit()
-	}()
-
-	stateRaw, err := s.pi.call(ctx, map[string]any{"type": "get_state"})
-	if err != nil {
-		s.shutdown()
-		return nil, err
-	}
-	var state struct {
-		SessionID     string `json:"sessionId"`
-		ThinkingLevel string `json:"thinkingLevel"`
-		Model         *struct {
-			ID            string `json:"id"`
-			ContextWindow uint64 `json:"contextWindow"`
-		} `json:"model"`
-	}
-	if err := json.Unmarshal(stateRaw, &state); err != nil || strings.TrimSpace(state.SessionID) == "" {
-		s.shutdown()
-		return nil, fmt.Errorf("pi get_state gave no session id: %s", shortText(string(stateRaw), 300))
 	}
 	s.id = state.SessionID
 	s.defaultEffort = strings.ToLower(strings.TrimSpace(state.ThinkingLevel))
@@ -216,21 +199,13 @@ func (b *Bridge) dropSession(s *session) {
 
 // shutdown ends the session's pi (orderly, then by force) and fails a turn still waiting.
 func (s *session) shutdown() {
-	if s.pi != nil {
-		s.pi.stop(3 * time.Second)
-	}
-	if s.stopPi != nil {
-		s.stopPi()
-	}
-}
-
-// onExit: pi is gone. A turn still waiting on it fails with why.
-func (s *session) onExit() {
 	s.mu.Lock()
-	t := s.turn
+	s.closed = true
 	s.mu.Unlock()
-	if t != nil {
-		t.finish(turnOutcome{err: errors.New(s.pi.exitReason())})
+	s.startMu.Lock() // a restart under way ends first
+	defer s.startMu.Unlock()
+	if pi := s.agent(); pi != nil {
+		pi.stop(stopGrace)
 	}
 }
 
@@ -246,7 +221,15 @@ func (s *session) setModel(ctx context.Context, id string) error {
 	if same {
 		return nil
 	}
-	raw, err := s.pi.call(ctx, map[string]any{"type": "set_model", "provider": s.b.opts.Provider, "modelId": id})
+	pi, err := s.liveAgent(ctx)
+	if err != nil {
+		return err
+	}
+	return s.applyModel(ctx, pi, id)
+}
+
+func (s *session) applyModel(ctx context.Context, pi *piProc, id string) error {
+	raw, err := pi.call(ctx, map[string]any{"type": "set_model", "provider": s.b.opts.Provider, "modelId": id})
 	if err != nil {
 		return err
 	}
@@ -277,15 +260,19 @@ func (s *session) setEffort(ctx context.Context, effort string) error {
 	cur := s.effort
 	def := s.defaultEffort
 	s.mu.Unlock()
+	if level == cur || (resetToDefault && cur == "") {
+		return nil
+	}
+	pi, err := s.liveAgent(ctx)
+	if err != nil {
+		return err
+	}
 	if resetToDefault {
-		if cur == "" {
-			return nil
-		}
 		target := def
 		if target == "" {
 			target = "medium"
 		}
-		if _, err := s.pi.call(ctx, map[string]any{"type": "set_thinking_level", "level": target}); err != nil {
+		if _, err := pi.call(ctx, map[string]any{"type": "set_thinking_level", "level": target}); err != nil {
 			return err
 		}
 		s.mu.Lock()
@@ -293,10 +280,7 @@ func (s *session) setEffort(ctx context.Context, effort string) error {
 		s.mu.Unlock()
 		return nil
 	}
-	if level == cur {
-		return nil
-	}
-	if _, err := s.pi.call(ctx, map[string]any{"type": "set_thinking_level", "level": level}); err != nil {
+	if _, err := pi.call(ctx, map[string]any{"type": "set_thinking_level", "level": level}); err != nil {
 		return err
 	}
 	s.mu.Lock()

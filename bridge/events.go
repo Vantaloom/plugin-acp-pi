@@ -151,6 +151,7 @@ func (s *session) onMessageEnd(raw json.RawMessage) {
 	s.mu.Lock()
 	t := s.turn
 	var streamed map[int]bool
+	s.answered = true
 	if t != nil {
 		streamed = t.streamed
 		t.lastStop = e.Message.StopReason
@@ -443,8 +444,9 @@ func (s *session) onCompactionEnd(raw json.RawMessage) {
 	var e struct {
 		Reason string `json:"reason"`
 		Result *struct {
-			Summary      string `json:"summary"`
-			TokensBefore uint64 `json:"tokensBefore"`
+			Summary          string `json:"summary"`
+			FirstKeptEntryID string `json:"firstKeptEntryId"`
+			TokensBefore     uint64 `json:"tokensBefore"`
 		} `json:"result"`
 		Aborted      bool   `json:"aborted"`
 		ErrorMessage string `json:"errorMessage"`
@@ -454,14 +456,18 @@ func (s *session) onCompactionEnd(raw json.RawMessage) {
 	switch {
 	case e.Result != nil:
 		// The context after it is only pi's estimate until the next response: no post count (the host shows 0).
+		summary := e.Result.Summary
+		if summary != "" {
+			summary += s.keptSteps(e.Result.FirstKeptEntryID)
+		}
 		s.mu.Lock()
-		s.lastUsed = 0
+		s.lastUsed, s.compactionSummary = 0, summary
 		s.mu.Unlock()
 		s.b.emit(s.id, map[string]any{
 			"sessionUpdate": "context_compaction",
 			"title":         "上下文已压缩",
 			"status":        "completed",
-			"_meta":         map[string]any{"trigger": trigger, "preTokens": e.Result.TokensBefore, "summary": e.Result.Summary},
+			"_meta":         map[string]any{"trigger": trigger, "preTokens": e.Result.TokensBefore, "summary": summary},
 		})
 	case e.Aborted:
 		s.b.emit(s.id, map[string]any{

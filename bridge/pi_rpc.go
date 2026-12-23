@@ -172,6 +172,12 @@ func (p *piProc) markExited(err error) {
 	close(p.done)
 }
 
+func (p *piProc) hasExited() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.exited
+}
+
 // exitReason says why pi is gone: its exit status and the end of what it wrote to stderr.
 func (p *piProc) exitReason() string {
 	p.mu.Lock()
@@ -288,7 +294,7 @@ func shortText(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return strings.ToValidUTF8(s[:n], "") + "…"
 }
 
 func firstNonEmpty(vals ...string) string {
