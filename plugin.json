@@ -8,6 +8,13 @@
   "category": "expert",
   "summary": "在工作台里使用 pi 智能体",
   "description": "把 pi 接进工作台。模型网关里的模型都能用，子代理由 Vantaloom 编排。已有的 pi 会话可以导入后接着聊。",
+  "translations": {
+    "en": {
+      "name": "pi",
+      "summary": "Use the pi agent in the workbench",
+      "description": "Connects pi to the workbench. Every model in the model gateway works with it, and Vantaloom runs its subagents. Existing pi conversations can be imported and continued."
+    }
+  },
   "permissions": [
     "process",
     "filesystem",
